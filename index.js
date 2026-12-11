@@ -194,6 +194,25 @@ async function loadState() {
     Object.entries(data.translateEnabled || {}).forEach(([id, v]) => translateEnabled.set(id, v));
     Object.entries(data.groupLangMode || {}).forEach(([id, mode]) => groupLangMode.set(id, mode));
     Object.entries(data.glossary || {}).forEach(([term, note]) => GLOSSARY.set(term, note));
+    // ⚠️ 一次性清理：舊版詞彙庫原本把一批公司/產品名稱（富林、展翼屋、宿舍…等）固定設成
+    // 「保留原文，不要翻譯這個詞」，這份設定早就透過 saveState() 存進 Upstash 了。
+    // 現在新版把這個「保留原文」預設值從程式碼裡拿掉，但只要 Upstash 裡還留著這筆舊資料，
+    // 上面這行合併回來後，這些詞還是會被恢復成「保留原文」，把「讓 Claude 正常自動翻成泰文」
+    // 的新行為蓋掉——這就是為什麼拿掉預設值之後，這些詞看起來「還是一樣」沒被翻譯。
+    // 這裡把 Upstash 裡還殘留著這個舊固定文字的詞彙全部清掉並重新存檔；
+    // 之後若管理員自己用 @加詞彙 重新設定同樣的詞，note 文字不會剛好相同，不會被這裡誤刪。
+    const LEGACY_KEEP_ORIGINAL_NOTE = "保留原文，不要翻譯這個詞";
+    let legacyRemoved = 0;
+    for (const [term, note] of [...GLOSSARY]) {
+      if (note === LEGACY_KEEP_ORIGINAL_NOTE) {
+        GLOSSARY.delete(term);
+        legacyRemoved++;
+      }
+    }
+    if (legacyRemoved > 0) {
+      console.log(`[State] 清除了 ${legacyRemoved} 筆 Upstash 裡殘留的舊版「保留原文」詞彙`);
+      saveState();
+    }
     Object.entries(data.groups || {}).forEach(([sourceId, g]) => {
       groups.set(sourceId, {
         name: g.name,
