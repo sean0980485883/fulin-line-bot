@@ -7,7 +7,7 @@ const LINE_CHANNEL_ACCESS_TOKEN = process.env.LINE_CHANNEL_ACCESS_TOKEN;
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 const PORT = process.env.PORT || 3000;
 // ─── 設定持久化（Upstash Redis） ──────────────────────────────
-// 每個群組的設定（語言模式、翻譯開關、忽略狀態、記事、定時提醒…）都會存到 Upstash
+// 每個群組的設定（語言模式、翻譯開關、忽略狀態等）都會存到 Upstash
 // Redis（免費外部服務），不是存在 Render 的本機硬碟。
 // 原因：Render 的本機硬碟只要「重新部署」就會整個清空，免費版/付費版都一樣（除非
 // 額外加購 Persistent Disk）。改存到 Upstash 之後，不管重新部署、休眠喚醒、當機
@@ -23,88 +23,6 @@ const ADMIN_IDS = process.env.ADMIN_IDS
 let allowedUsers = process.env.ALLOWED_USER_IDS
   ? new Set(process.env.ALLOWED_USER_IDS.split(",").map(id => id.trim()).filter(Boolean))
   : new Set();
-// ─── 定時提醒系統 ──────────────────────────────────────────────
-// 結構：Map<sourceId, [{id, hour, minute, message, timerId}]>
-const groupReminders = new Map();
-let reminderIdCounter = 1;
-function getTWNow() {
-  // 台灣時間 UTC+8
-  const now = new Date();
-  const tw = new Date(now.getTime() + 8 * 60 * 60 * 1000);
-  return tw;
-}
-// 台灣時間的「今天日期」字串（YYYY-MM-DD），用來判斷某個提醒今天到底發過了沒有
-function getTWDateString(twDate = getTWNow()) {
-  return `${twDate.getUTCFullYear()}-${String(twDate.getUTCMonth() + 1).padStart(2, "0")}-${String(twDate.getUTCDate()).padStart(2, "0")}`;
-}
-function getNextTriggerMs(hour, minute) {
-  const now = new Date();
-  const tw = new Date(now.getTime() + 8 * 60 * 60 * 1000);
-  const next = new Date(tw);
-  next.setUTCHours(hour - 8 < 0 ? hour - 8 + 24 : hour - 8, minute, 0, 0);
-  // 換算回 UTC
-  const nextUTC = new Date(next.getTime());
-  if (nextUTC <= now) nextUTC.setUTCDate(nextUTC.getUTCDate() + 1);
-  return nextUTC - now;
-}
-function scheduleReminder(sourceId, reminder) {
-  const { hour, minute, message, id } = reminder;
-  function doFire() {
-    console.log(`[Reminder #${id}] 發送提醒到 ${sourceId}：${message}`);
-    // 在群組發送真的 @全體 通知 + 提醒內容
-    pushToGroup(sourceId, `⏰ ${message}`);
-    reminder.lastFiredDate = getTWDateString();
-    saveState();
-  }
-  function trigger() {
-    doFire();
-    // 設定下一次（24小時後）
-    reminder.timerId = setTimeout(trigger, getNextTriggerMs(hour, minute));
-  }
-  // ⚠️ 重要修正：Render 免費方案沒有流量時會整個把伺服器關掉（不是單純睡著），
-  // 這裡排的 setTimeout 計時器也會跟著消失。如果關機的那段時間剛好跨過今天的提醒時間點，
-  // 伺服器醒來後只會重新排「明天」的提醒，今天這一次就這樣悄悄漏掉，使用者完全不會知道。
-  // 這裡加一個補發機制：只要是「已經生效過的提醒」（lastFiredDate 有值，代表不是剛建立的新提醒）
-  // 重新排程時，發現今天這個時間點已經過了、但今天還沒發過，就立刻補發一次，不用等到明天。
-  // （剛用 @定時提醒 新建立的提醒 lastFiredDate 是 undefined，不會觸發補發，
-  //   避免「設定的時間剛好是今天稍早」被誤判成漏發而馬上狂發一次。）
-  if (reminder.lastFiredDate) {
-    const tw = getTWNow();
-    const todayStr = getTWDateString(tw);
-    const todayScheduledPassed =
-      tw.getUTCHours() > hour || (tw.getUTCHours() === hour && tw.getUTCMinutes() >= minute);
-    if (todayScheduledPassed && reminder.lastFiredDate !== todayStr) {
-      console.log(`[Reminder #${id}] 偵測到今天的提醒被漏掉了（伺服器可能剛才休眠/重啟過），立即補發一次`);
-      doFire();
-    }
-  }
-  const delay = getNextTriggerMs(hour, minute);
-  const nextTW = new Date(Date.now() + delay + 8 * 60 * 60 * 1000);
-  console.log(`[Reminder #${id}] 下次發送：台灣時間 ${String(nextTW.getUTCHours()).padStart(2,'0')}:${String(nextTW.getUTCMinutes()).padStart(2,'0')}（${Math.round(delay/1000/60)} 分鐘後）`);
-  reminder.timerId = setTimeout(trigger, delay);
-}
-// ─── LINE Push 到群組（用 Push API，並用 textV2 真的 @全體 通知） ──────
-async function pushToGroup(groupId, text) {
-  try {
-    const r = await axios.post(
-      "https://api.line.me/v2/bot/message/push",
-      {
-        to: groupId,
-        messages: [{
-          type: "textV2",
-          text: "{everyone}\n" + text,
-          substitution: {
-            everyone: { type: "mention", mentionee: { type: "all" } }
-          }
-        }]
-      },
-      { headers: { Authorization: "Bearer " + LINE_CHANNEL_ACCESS_TOKEN, "Content-Type": "application/json" }, timeout: 10000 }
-    );
-    console.log("[PushGroup] to:", groupId, "status:", r.status);
-  } catch (err) {
-    console.error("[PushGroup ERROR]", groupId, err.response ? JSON.stringify(err.response.data) : err.message);
-  }
-}
 const translateEnabled = new Map();
 // ─── 語言模式系統 ─────────────────────────────────────────────
 // 每個群組獨立設定語言模式
@@ -179,6 +97,16 @@ const LANG_MODES = {
 function getGroupMode(sourceId) {
   return groupLangMode.get(sourceId) || "ZH_TH_EN";
 }
+// 每個語言模式「這次輸出應該要有幾行」：等於這個模式包含的語言數 - 1
+// （因為規則是翻成「除了偵測到的輸入語言之外」的其他語言，不會翻回原本那個語言）。
+// translateText() 用這個來檢查 Claude 是不是漏翻了某個語言。
+const EXPECTED_TRANSLATION_LINES = {
+  ZH_TH_EN: 2,
+  ID_ZH_EN: 2,
+  ZH_EN: 1,
+  ZH_MY_EN: 2,
+  ZH_MY_EN_TH: 3,
+};
 function isTranslateOn(sourceId) {
   return translateEnabled.get(sourceId) !== false;
 }
@@ -222,18 +150,11 @@ function serializeState() {
     translateEnabled: Object.fromEntries(translateEnabled),
     groupLangMode: Object.fromEntries(groupLangMode),
     glossary: Object.fromEntries(GLOSSARY),
-    reminderIdCounter,
     groups: Object.fromEntries(
       [...groups].map(([sourceId, g]) => [sourceId, {
         name: g.name,
         lastActiveAt: g.lastActiveAt instanceof Date ? g.lastActiveAt.toISOString() : g.lastActiveAt,
       }])
-    ),
-    groupReminders: Object.fromEntries(
-      [...groupReminders].map(([sourceId, list]) => [
-        sourceId,
-        list.map(r => ({ id: r.id, hour: r.hour, minute: r.minute, message: r.message, lastFiredDate: r.lastFiredDate || null })),
-      ])
     ),
   };
 }
@@ -273,20 +194,13 @@ async function loadState() {
     Object.entries(data.translateEnabled || {}).forEach(([id, v]) => translateEnabled.set(id, v));
     Object.entries(data.groupLangMode || {}).forEach(([id, mode]) => groupLangMode.set(id, mode));
     Object.entries(data.glossary || {}).forEach(([term, note]) => GLOSSARY.set(term, note));
-    if (typeof data.reminderIdCounter === "number") reminderIdCounter = data.reminderIdCounter;
     Object.entries(data.groups || {}).forEach(([sourceId, g]) => {
       groups.set(sourceId, {
         name: g.name,
         lastActiveAt: g.lastActiveAt ? new Date(g.lastActiveAt) : new Date(),
       });
     });
-    let restoredReminders = 0;
-    Object.entries(data.groupReminders || {}).forEach(([sourceId, list]) => {
-      const restored = list.map(r => ({ ...r, timerId: null }));
-      groupReminders.set(sourceId, restored);
-      restored.forEach(r => { scheduleReminder(sourceId, r); restoredReminders++; });
-    });
-    console.log(`[State] 已從 Upstash 讀回設定：${groups.size} 個群組、${restoredReminders} 筆定時提醒已重新排定`);
+    console.log(`[State] 已從 Upstash 讀回設定：${groups.size} 個群組`);
   } catch (err) {
     console.error("[State] 讀取設定失敗，將使用預設值啟動：", err.response ? JSON.stringify(err.response.data) : err.message);
   }
@@ -450,6 +364,16 @@ async function translateText(text, modeKey) {
   if (!translated) {
     throw new Error("Claude 回應沒有文字內容：" + JSON.stringify(data).substring(0, 300));
   }
+  // ⚠️ 另一個會讓翻譯「悄悄消失」的狀況：Claude 這次確實有回文字，但漏翻了某一個語言
+  // （最常見是漏掉泰文那一行），導致訊息看起來「翻譯成功」，但其實少了一種語言。
+  // 每個語言模式規定了這次輸出應該要有幾行（= 這個模式的語言數 - 1，因為不用翻回原本語言），
+  // 這裡檢查實際行數是否足夠，不夠就當成這次翻譯失敗（丟出錯誤），讓重試機制接手重翻一次，
+  // 絕對不要把「漏翻一個語言」的結果當成成功、存進快取或送出去。
+  const expectedLines = EXPECTED_TRANSLATION_LINES[modeKey] || EXPECTED_TRANSLATION_LINES.ZH_TH_EN;
+  const actualLines = translated.split("\n").map(l => l.trim()).filter(Boolean).length;
+  if (actualLines < expectedLines) {
+    throw new Error(`Claude 翻譯結果漏翻了某個語言（預期至少 ${expectedLines} 行，實際只有 ${actualLines} 行）：` + translated.substring(0, 200));
+  }
   translationCache.set(cacheKey, translated);
   if (translationCache.size > TRANSLATION_CACHE_MAX) {
     translationCache.delete(translationCache.keys().next().value);
@@ -531,12 +455,12 @@ app.post("/webhook", verifyLineSignature, async (req, res) => {
     await getOrCreateGroup(sourceId, event.source);
     touchGroup(sourceId);
     try {
-      // 📋 @目錄（精簡版：機器人現在只專注翻譯＋定時提醒兩個功能）
+      // 📋 @目錄（精簡版：機器人現在只專注翻譯功能）
       if (["@目錄", "@选单", "@選單", "@menu", "@產品目錄"].includes(text)) {
         const curMode = LANG_MODES[getGroupMode(sourceId)];
         await replyMessages(replyToken, [{
           type: "text",
-          text: `📋 富林 LINE 機器人\n\n🌐 翻譯功能：${curMode.desc}\n開/關：@開翻譯　@關翻譯\n切換語言：@語言設定\n查看詞彙庫：@詞彙庫\n📷 回覆/引用泰文照片 + @翻照片　自動翻譯照片裡的泰文\n\n⏰ 定時提醒（管理員）：\n@定時提醒 08:30 內容\n查看：@提醒列表　@全部提醒`
+          text: `📋 富林 LINE 機器人\n\n🌐 翻譯功能：${curMode.desc}\n開/關：@開翻譯　@關翻譯\n切換語言：@語言設定\n查看詞彙庫：@詞彙庫\n📷 回覆/引用泰文照片 + @翻照片　自動翻譯照片裡的泰文`
         }], quoteToken);
         continue;
       }
@@ -629,97 +553,6 @@ app.post("/webhook", verifyLineSignature, async (req, res) => {
         groupLangMode.set(sourceId, "ZH_MY_EN_TH");
         saveState();
         await replyMessages(replyToken, [{ type: "text", text: "✅ 語言模式：中緬英泰\n🇹🇼 中文 ↔ 🇲🇲 緬甸文 ↔ 🇺🇸 英文 ↔ 🇹🇭 泰文" }], quoteToken);
-        continue;
-      }
-      // ════════════════════════════════════════
-      // ⏰ 定時提醒（管理員，公開發群組 @all）
-      // ════════════════════════════════════════
-      // @定時提醒 08:30 記得打卡
-      if (text.startsWith("@定時提醒")) {
-        if (!isAdmin) continue;
-        const match = text.match(/^@定時提醒\s+(\d{1,2}):(\d{2})\s+(.+)$/);
-        if (!match) {
-          await pushMessage(userId, [{
-            type: "text",
-            text: "⚠️ 格式錯誤\n\n正確格式：\n@定時提醒 08:30 記得打卡\n@定時提醒 18:00 今日工作回報\n\n時間為台灣時間（24小時制）"
-          }]);
-          continue;
-        }
-        const hour = parseInt(match[1]);
-        const minute = parseInt(match[2]);
-        const msg = match[3].trim();
-        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
-          await pushMessage(userId, [{ type: "text", text: "⚠️ 時間格式錯誤，請輸入 00:00 ~ 23:59" }]);
-          continue;
-        }
-        if (!groupReminders.has(sourceId)) groupReminders.set(sourceId, []);
-        const list = groupReminders.get(sourceId);
-        const newReminder = { id: reminderIdCounter++, hour, minute, message: msg, timerId: null };
-        list.push(newReminder);
-        scheduleReminder(sourceId, newReminder);
-        saveState();
-        const g = await getOrCreateGroup(sourceId, event.source);
-        console.log(`[Reminder] 新增 #${newReminder.id} | 群組：${g.name} | 時間：${String(hour).padStart(2,'0')}:${String(minute).padStart(2,'0')} | 內容：${msg}`);
-        await pushMessage(userId, [{
-          type: "text",
-          text: `⏰ 定時提醒已設定 #${newReminder.id}\n群組：【${g.name}】\n時間：每天 ${String(hour).padStart(2,'0')}:${String(minute).padStart(2,'0')}（台灣時間）\n內容：${msg}\n\n傳 @提醒列表 查看所有提醒`
-        }]);
-        continue;
-      }
-      // @提醒列表
-      if (["@提醒列表", "@定時列表"].includes(text)) {
-        if (!isAdmin) continue;
-        const list = groupReminders.get(sourceId) || [];
-        if (!list.length) {
-          await pushMessage(userId, [{ type: "text", text: "📋 此群組目前沒有設定定時提醒" }]);
-        } else {
-          const g = await getOrCreateGroup(sourceId, event.source);
-          let msg = `⏰ 【${g.name}】定時提醒（${list.length} 筆）\n\n`;
-          list.forEach(r => {
-            msg += `#${r.id} ${String(r.hour).padStart(2,'0')}:${String(r.minute).padStart(2,'0')} 每天\n　${r.message}\n\n`;
-          });
-          msg += "傳 @刪除提醒 編號 可刪除";
-          await pushMessage(userId, [{ type: "text", text: msg.trim() }]);
-        }
-        continue;
-      }
-      // @全部提醒 —— 管理員在任何地方（含私訊）都能一次看到所有群組的提醒
-      if (["@全部提醒", "@所有提醒"].includes(text)) {
-        if (!isAdmin) continue;
-        let totalCount = 0;
-        let msg = `⏰ 全部群組定時提醒\n${"═".repeat(20)}\n`;
-        for (const [srcId, list] of groupReminders) {
-          if (!list.length) continue;
-          const g = groups.get(srcId);
-          const gName = g ? g.name : srcId.substring(0, 8) + "...";
-          msg += `\n【${gName}】\n`;
-          list.forEach(r => {
-            msg += `#${r.id} ${String(r.hour).padStart(2,'0')}:${String(r.minute).padStart(2,'0')} 每天　${r.message}\n`;
-            totalCount++;
-          });
-        }
-        if (totalCount === 0) {
-          await pushMessage(userId, [{ type: "text", text: "📋 目前沒有任何群組設定定時提醒" }]);
-        } else {
-          msg += `\n${"═".repeat(20)}\n共 ${totalCount} 筆提醒`;
-          await pushMessage(userId, [{ type: "text", text: msg.trim() }]);
-        }
-        continue;
-      }
-      // @刪除提醒 1
-      if (text.startsWith("@刪除提醒")) {
-        if (!isAdmin) continue;
-        const num = parseInt(text.replace(/^@刪除提醒\s*/, "").trim());
-        const list = groupReminders.get(sourceId) || [];
-        const idx = list.findIndex(r => r.id === num);
-        if (idx === -1) {
-          await pushMessage(userId, [{ type: "text", text: `⚠️ 找不到提醒 #${num}，傳 @提醒列表 確認編號` }]);
-          continue;
-        }
-        const removed = list.splice(idx, 1)[0];
-        if (removed.timerId) clearTimeout(removed.timerId);
-        saveState();
-        await pushMessage(userId, [{ type: "text", text: `✅ 已刪除定時提醒 #${removed.id}\n${String(removed.hour).padStart(2,'0')}:${String(removed.minute).padStart(2,'0')} ${removed.message}` }]);
         continue;
       }
       if (text.startsWith("@命名")) {
@@ -851,6 +684,6 @@ app.get("/", (req, res) => {
   app.listen(PORT, () => {
     console.log("✅ 富林 LINE 機器人啟動，Port:", PORT);
     console.log("ADMIN_IDS:", ADMIN_IDS.length > 0 ? ADMIN_IDS : "未設定");
-    if (!UPSTASH_CONFIGURED) console.log("[State] ⚠️ 未設定 Upstash，群組設定／定時提醒重啟後會遺失");
+    if (!UPSTASH_CONFIGURED) console.log("[State] ⚠️ 未設定 Upstash，群組設定重啟後會遺失");
   });
 })();
